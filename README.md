@@ -5,8 +5,8 @@ VRChat (o VRChat só baixa textos e imagens de alguns sites, e o github.io é um
 roda no GitHub Actions e publica a pasta `site` no GitHub Pages.
 
 Every half hour, copies current Earth and sky data (clouds, aurora, lightning, fires, the Sun, the ISS, comets, the Kp
-index, the solar wind, solar X-rays and flares, the NOAA space weather scales and the active tropical cyclones) to a
-page, for the OASIS Observatory world in VRChat.
+index, the solar wind, solar X-rays and flares, the NOAA space weather scales, the active tropical cyclones, today's
+snow and sea ice and the closest asteroid flyby) to a page, for the OASIS Observatory world in VRChat.
 
 ## Arquivos (https://saifergreen.github.io/oasis-clima-espacial/)
 
@@ -21,12 +21,25 @@ page, for the OASIS Observatory world in VRChat.
   - `escalas hora R S G chance_M chance_X`: as escalas da NOAA de agora (0 a 5) e a chance (%) de explosões M e X hoje.
   - `ciclone hora código lat lon vento_m/s pressão_hPa nome`: um ciclone tropical ativo (o vento máximo médio de 1
     minuto; o nome é `-` se ele ainda não tem nome). Do mais forte para o mais fraco, até 8.
+  - `gelo hora ims sea_ice hora_extensao norte media_norte sul media_sul`: a hora de `gelo.png`, os dias dos arquivos
+    usados (o IMS, `AAAADDD`, e o Sea Ice Index, `AAAAMMDD`), o dia da extensão do gelo do mar e a extensão (milhões de
+    km²) no norte e no sul, com a média de 1981 a 2010 nesse dia do ano.
+  - `asteroide hora_maximo km km/s H metros_min metros_max inicio passo n nome`: o asteroide que passa mais perto da
+    Terra (até 10 distâncias da Lua) entre 12 horas atrás e 7 dias para a frente: a hora em que ele chega mais perto, a
+    distância do centro da Terra nessa hora, a velocidade em relação à Terra, a magnitude absoluta (H) e o tamanho (o
+    medido ou, pelo H, de refletividade 25% a 5%). Embaixo vêm `n` linhas com a trajetória em volta do centro da Terra (posição e velocidade
+    em km e km/s, J2000, de `passo` em `passo` segundos a partir de `inicio`, nas próximas 13 horas). Sem asteroide
+    perto, a linha não aparece.
 - `nuvens.jpg`: as nuvens (2048 x 1024, mapa-múndi com a longitude -180° na esquerda), pela temperatura do topo delas
   no infravermelho. Perto dos polos, onde os satélites geoestacionários não veem, entram nuvens desenhadas.
 - `eventos.png`: 2048 x 1024, mapa-múndi. Vermelho: aurora (a raiz da chance, 0 a 100%). Verde: queimadas das últimas
   24 horas (log10(1 + MW) / 3). Azul: relâmpagos (raiz de relâmpagos por segundo / 0,5). O pixel do canto de cima na
   esquerda vale 128 nos três canais (para conferir a leitura).
 - `sol.jpg`: o Sol de agora em luz visível, 512 x 512.
+- `gelo.png`: 2048 x 1024, mapa-múndi, uma vez por dia. Vermelho: quanto do pixel está coberto de neve ou de gelo (no
+  sul, a concentração do gelo do mar). Verde: quanto do pixel tem dado (o hemisfério norte inteiro e, no sul, até uns
+  39° S). No sul só vale o mar: na terra, os números são os do mar mais perto (a neve do hemisfério sul fica de fora).
+  O pixel do canto de cima na esquerda vale 128.
 
 As horas são em segundos desde 1/1/1970 (UTC).
 
@@ -43,11 +56,19 @@ As horas são em segundos desde 1/1/1970 (UTC).
   (FIRMS) (https://earthdata.nasa.gov/firms), part of the NASA Earth Science Data and Information System (ESDIS).
 - Sol: Courtesy of NASA/SDO and the AIA, EVE, and HMI science teams.
 - ISS: a trajetória pública da NASA (Johnson Space Center), https://nasa-public-data.s3.amazonaws.com/iss-coords/.
-- Cometas: NASA/JPL Solar System Dynamics, Small-Body Database (https://ssd.jpl.nasa.gov).
+- Cometas e asteroides: NASA/JPL Solar System Dynamics (https://ssd.jpl.nasa.gov): o Small-Body Database, a lista de
+  aproximações da Terra (CNEOS, https://cneos.jpl.nasa.gov) e o Horizons.
+- Neve e gelo: U.S. National Ice Center. (2008). IMS Daily Northern Hemisphere Snow and Ice Analysis at 1 km, 4 km, and
+  24 km Resolutions. (G02156, Version 1). Boulder, Colorado USA. National Snow and Ice Data Center.
+  https://doi.org/10.7265/N52R3PMC.
+- Gelo do mar: Fetterer, F., Knowles, K., Meier, W. N., Savoie, M., Windnagel, A. K. & Stafford, T. (2025). Sea Ice
+  Index. (G02135, Version 4). Boulder, Colorado USA. National Snow and Ice Data Center.
+  https://doi.org/10.7265/a98x-0f50.
 - Vento solar, raio X, explosões e escalas: NOAA Space Weather Prediction Center (`rtsw_wind_1m.json`,
   `rtsw_mag_1m.json`, `xray-flares-latest.json`, `xray-flares-7-day.json` e `noaa-scales.json`). Domínio público.
 - Ciclones tropicais: NOAA NCEP, o arquivo TC vitals do modelo GFS (https://nomads.ncep.noaa.gov), que junta os avisos
   do National Hurricane Center, do Central Pacific Hurricane Center e do Joint Typhoon Warning Center (JTWC). Os
   dados da NOAA são de domínio público (https://www.weather.gov/disclaimer).
 
-Este repositório não tem ligação com a NOAA, a NASA, o JPL ou o JTWC, e eles não apoiam o mundo.
+Este repositório não tem ligação com a NOAA, a NASA, o JPL, o JTWC, o U.S. National Ice Center ou a NSIDC, e eles não
+apoiam o mundo.
