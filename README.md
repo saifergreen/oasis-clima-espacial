@@ -9,5 +9,5 @@ the OASIS Observatory world in VRChat.
 
 - Página: https://saifergreen.github.io/oasis-clima-espacial/kp.txt
 - Formato: dois números, o Kp vezes 100 e a hora do valor, em segundos desde 1/1/1970 (UTC). Exemplo: `267 1796944800`.
-- Origem: https://services.swpc.noaa.gov/json/planetary_k_index_1m.json (o Kp estimado, minuto a minuto).
+- Origem: https://services.swpc.noaa.gov/json/planetary_k_index_1m.json (a média do Kp estimado minuto a minuto nos últimos 30 minutos).
 - Os dados são da NOAA, de domínio público. Este repositório não tem ligação com a NOAA.
