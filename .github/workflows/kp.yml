@@ -1,0 +1,46 @@
+name: Kp
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"   # de meia em meia hora, fora do começo da hora (quando o GitHub atrasa mais)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: kp
+  cancel-in-progress: false
+
+jobs:
+  kp:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publicar.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Baixar o Kp da NOAA
+        run: python3 kp.py
+
+      # O GitHub desliga o agendamento de um repositório público que passa 60 dias sem nenhum commit.
+      - name: Manter o agendamento ligado
+        run: |
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
+            date -u +%Y-%m-%d > ultima_volta.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add ultima_volta.txt
+            git commit -m "Mantém o agendamento ligado"
+            git push
+          fi
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - id: publicar
+        uses: actions/deploy-pages@v5
