@@ -2,7 +2,8 @@
 # Actions e grava a pasta "site", que vira a página do repositório:
 #
 #   kp.txt       o índice Kp (o formato antigo, que a versão do mundo de 10/12/2026 lê): "<Kp x 100> <hora>".
-#   agora.txt    o texto que o mundo lê: o Kp, a hora de cada imagem, a trajetória da ISS e as órbitas dos cometas.
+#   agora.txt    o texto que o mundo lê: o Kp, a hora de cada imagem, a trajetória da ISS, as órbitas dos cometas, o
+#                vento solar, o raio X do Sol (e as explosões), as escalas da NOAA e os ciclones tropicais de agora.
 #   nuvens.jpg   as nuvens do mundo inteiro (2048 x 1024, mapa-múndi), do infravermelho dos satélites geoestacionários.
 #   eventos.png  2048 x 1024, mapa-múndi: no vermelho a aurora (OVATION), no verde as queimadas (FIRMS) e no azul os
 #                relâmpagos (GLM, mais os estimados pelas nuvens fora da vista do GLM).
@@ -17,7 +18,9 @@ import io
 import json
 import math
 import os
+import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -470,6 +473,136 @@ def cometas():
     return ["cometa %s;%s;%s;%s;%s;%s;%s;%s;%s" % c[1:] for c in lista]
 
 
+# ----- Clima espacial (NOAA SWPC): o vento solar, o raio X do Sol e as escalas da NOAA -----
+
+MINUTOS_VENTO = 15
+FLUXO_CLASSE = {"A": 1e-8, "B": 1e-7, "C": 1e-6, "M": 1e-5, "X": 1e-4}   # W/m² da classe 1.0 de cada letra
+
+
+def vento_solar():
+    """O vento solar medido pelo satélite que a NOAA usa agora no ponto L1 (a 1,5 milhão de km da Terra, na direção do
+    Sol), na média dos últimos 15 minutos: a velocidade (km/s), a densidade (prótons por cm³) e o campo magnético que
+    ele traz (o total e o Bz, para o norte ou para o sul, em nT)."""
+    def media(url, chaves):
+        dados = [d for d in json.loads(baixar(url)) if d.get("active") and all(d.get(k) is not None for k in chaves)]
+        if not dados:
+            raise RuntimeError("nenhum dado do satélite ativo em " + url.split("/")[-1])
+        hora = lambda d: unix_de(d["time_tag"][:19], "%Y-%m-%dT%H:%M:%S")
+        ultima = max(hora(d) for d in dados)
+        perto = [d for d in dados if hora(d) > ultima - MINUTOS_VENTO * 60.0]
+        return ultima, [sum(float(d[k]) for d in perto) / len(perto) for k in chaves], perto[0]["source"]
+
+    hora, (velocidade, densidade), fonte = media("https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json",
+                                                 ("proton_speed", "proton_density"))
+    hora_campo, (total, bz), _ = media("https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json", ("bt", "bz_gsm"))
+    if not (150.0 < velocidade < 3000.0 and 0.0 <= densidade < 500.0 and 0.0 <= total < 500.0):
+        raise ValueError("vento solar fora do normal: %r km/s, %r por cm³, %r nT" % (velocidade, densidade, total))
+    print("  vento (%s): %.0f km/s, %.2f prótons por cm³; campo %.1f nT, Bz %.1f nT" % (fonte, velocidade, densidade,
+                                                                                        total, bz))
+    return "vento %d %.0f %.2f %.1f %.1f" % (min(hora, hora_campo), velocidade, densidade, total, bz)
+
+
+def fluxo(classe):
+    try:
+        return FLUXO_CLASSE[classe[0]] * float(classe[1:])
+    except (KeyError, ValueError, IndexError, TypeError):
+        return 0.0
+
+
+def raio_x():
+    """O raio X do Sol (GOES, de 0,1 a 0,8 nm): a classe de agora (A, B, C, M ou X), a última explosão e a maior das
+    últimas 24 horas (com a hora do pico e se ainda está acontecendo)."""
+    agora = json.loads(baixar("https://services.swpc.noaa.gov/json/goes/primary/xray-flares-latest.json"))
+    semana = json.loads(baixar("https://services.swpc.noaa.gov/json/goes/primary/xray-flares-7-day.json"))
+    if not agora or not agora[0].get("current_class"):
+        raise RuntimeError("sem o raio X de agora")
+    hora = lambda texto: unix_de(texto[:19], "%Y-%m-%dT%H:%M:%S")
+    explosoes = {}
+    for d in semana + agora:   # a explosão das duas listas fica com a versão da última (a de agora)
+        if d.get("begin_time") and d.get("max_time") and d.get("max_class"):
+            explosoes[d["begin_time"]] = d
+    lista = sorted(explosoes.values(), key=lambda d: hora(d["begin_time"]))
+    dia = [d for d in lista if hora(d["max_time"]) > UNIX - 86400.0]
+    ultima = lista[-1] if lista else None
+    maior = max(dia, key=lambda d: fluxo(d["max_class"])) if dia else None
+    linha = "raiox %d %s" % (hora(agora[0]["time_tag"]), agora[0]["current_class"])
+    for d in (ultima, maior):
+        linha += " %d %s %d" % (hora(d["max_time"]), d["max_class"], 0 if d.get("end_time") else 1) if d else " 0 - 0"
+    print("  raio X agora %s; a última explosão %s (pico %s); a maior em 24 h %s" % (
+        agora[0]["current_class"], ultima and ultima["max_class"], ultima and ultima["max_time"],
+        maior and maior["max_class"]))
+    return linha
+
+
+def escalas():
+    """As escalas da NOAA de agora (R: apagão de rádio, pelas explosões; S: tempestade de radiação; G: tempestade
+    geomagnética; de 0 a 5) e a chance (%) de explosões M (R1 e R2) e X (R3 ou mais) hoje."""
+    d = json.loads(baixar("https://services.swpc.noaa.gov/products/noaa-scales.json"))
+    agora, hoje = d["0"], d["1"]
+    hora = unix_de(agora["DateStamp"] + " " + agora["TimeStamp"], "%Y-%m-%d %H:%M:%S")
+    nivel = lambda x: int(x["Scale"] or 0)
+    chance = lambda x: int(x or 0)
+    linha = "escalas %d %d %d %d %d %d" % (hora, nivel(agora["R"]), nivel(agora["S"]), nivel(agora["G"]),
+                                           chance(hoje["R"]["MinorProb"]), chance(hoje["R"]["MajorProb"]))
+    print("  " + linha)
+    return linha
+
+
+# ----- Ciclones tropicais (o "TC vitals" do NCEP, da NOAA: os avisos do NHC, do CPHC e do JTWC) -----
+
+MAXIMO_CICLONES = 8
+NUMEROS = ("ZERO ONE TWO THREE FOUR FIVE SIX SEVEN EIGHT NINE TEN ELEVEN TWELVE THIRTEEN FOURTEEN FIFTEEN SIXTEEN "
+           "SEVENTEEN EIGHTEEN NINETEEN TWENTY THIRTY FORTY FIFTY").split()
+
+
+def ciclones():
+    """Os ciclones tropicais de agora no mundo inteiro, pelo arquivo TC vitals que o modelo GFS da NOAA usa (de 6 em 6
+    horas): os avisos do NHC e do CPHC (Atlântico e Pacífico leste e central) e do JTWC (os outros oceanos). Cada linha
+    tem a hora do aviso, o código (número e oceano), o lugar, o vento máximo (m/s, médio de 1 minuto), a pressão no
+    centro (hPa) e o nome ("-" se ainda não tem). As áreas em observação (números 90 a 99) ficam de fora."""
+    ciclo = AGORA.replace(hour=AGORA.hour // 6 * 6, minute=0, second=0, microsecond=0)
+    for _ in range(5):
+        url = ciclo.strftime("https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.%Y%m%d/%H/atmos/"
+                             "gfs.t%Hz.syndata.tcvitals.tm00")
+        try:
+            texto = baixar(url, 60).decode("ascii", "replace")
+        except urllib.error.HTTPError:   # o ciclo ainda não saiu (a NOAA responde 403)
+            texto = None
+        if texto is not None and not texto.lstrip().startswith("<"):
+            break
+        ciclo -= datetime.timedelta(hours=6)
+    else:
+        raise RuntimeError("nenhum TC vitals nos últimos 5 ciclos do GFS")
+    lista = []
+    codigos = set()
+    for l in texto.splitlines():
+        if len(l) < 73:
+            continue
+        codigo = l[5:8]
+        try:
+            numero = int(codigo[:2])
+            hora = unix_de(l[19:27] + l[28:32], "%Y%m%d%H%M")
+            lat = int(l[33:36]) / 10.0 * (-1.0 if l[36] == "S" else 1.0)
+            lon = int(l[38:42]) / 10.0 * (-1.0 if l[42] == "W" else 1.0)
+            pressao = int(l[52:56])
+            vento = int(l[67:69])
+        except ValueError:
+            continue
+        if numero >= 90 or vento <= 0 or codigo in codigos:
+            continue
+        codigos.add(codigo)
+        nome = l[9:18].strip()
+        sem_nome = not nome or nome in ("INVEST", "NONAME", "UNNAMED") or re.fullmatch("(?:%s|-)+" % "|".join(NUMEROS), nome)
+        lista.append((vento, "ciclone %d %s %.1f %.1f %d %d %s" % (hora, codigo, lat, lon, vento, pressao,
+                                                                    "-" if sem_nome else nome.title())))
+    lista.sort(key=lambda c: -c[0])
+    linhas = [c[1] for c in lista[:MAXIMO_CICLONES]]
+    print("  %s: %d ciclones" % (url.split("/")[-1] + " de " + ciclo.strftime("%d/%m %H:%M UTC"), len(linhas)))
+    for linha in linhas:
+        print("  " + linha)
+    return linhas
+
+
 # ----- Tudo junto -----
 
 def parte(nome, funcao, *args):
@@ -570,6 +703,16 @@ def main():
     if linhas_cometas is None:
         linhas_cometas = linhas_anteriores(antes, ("cometa",))
 
+    # O clima espacial e os ciclones: o que falhar fica com as linhas anteriores.
+    linhas_clima = []
+    for nome, prefixo, funcao in (("Vento solar", "vento", vento_solar), ("Raio X", "raiox", raio_x),
+                                  ("Escalas da NOAA", "escalas", escalas)):
+        linha = parte(nome, funcao)
+        linhas_clima += [linha] if linha else linhas_anteriores(antes, (prefixo,))
+    linhas_ciclones = parte("Ciclones", ciclones)
+    if linhas_ciclones is None:
+        linhas_ciclones = linhas_anteriores(antes, ("ciclone",))
+
     with open(os.path.join(SITE, "agora.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write("oasis 1 %d\n" % UNIX)
         if k is not None:
@@ -577,7 +720,7 @@ def main():
         for nome in ("nuvens", "eventos", "sol"):
             if nome in horas:
                 f.write("%s %d\n" % (nome, horas[nome]))
-        for linha in linhas_iss + linhas_cometas:
+        for linha in linhas_iss + linhas_cometas + linhas_clima + linhas_ciclones:
             f.write(linha + "\n")
         f.write("fim\n")
     for nome in sorted(os.listdir(SITE)):
