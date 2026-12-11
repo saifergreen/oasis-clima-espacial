@@ -3,17 +3,22 @@
 #
 #   kp.txt       o índice Kp (o formato antigo, que a versão do mundo de 10/12/2026 lê): "<Kp x 100> <hora>".
 #   agora.txt    o texto que o mundo lê: o Kp, a hora de cada imagem, a trajetória da ISS, as órbitas dos cometas, o
-#                vento solar, o raio X do Sol (e as explosões), as escalas da NOAA e os ciclones tropicais de agora.
+#                vento solar, o raio X do Sol (e as explosões), as escalas da NOAA, os ciclones tropicais de agora, o
+#                tamanho do gelo do mar e o asteroide que passa mais perto da Terra nos próximos dias (com a trajetória).
 #   nuvens.jpg   as nuvens do mundo inteiro (2048 x 1024, mapa-múndi), do infravermelho dos satélites geoestacionários.
 #   eventos.png  2048 x 1024, mapa-múndi: no vermelho a aurora (OVATION), no verde as queimadas (FIRMS) e no azul os
 #                relâmpagos (GLM, mais os estimados pelas nuvens fora da vista do GLM).
 #   sol.jpg      o Sol de agora em luz visível (SDO/HMI), 512 x 512, com o disco encostando nas bordas.
+#   gelo.png     2048 x 1024, mapa-múndi: no vermelho quanto do pixel está branco (neve ou gelo), no verde quanto dele
+#                tem dado (o hemisfério norte inteiro, do IMS, e do sul até uns 39° S, do Sea Ice Index, que só vale
+#                no mar: na terra do sul, os números são os do mar mais perto).
 #
 # Os mapas-múndi têm a longitude -180° na esquerda e o norte em cima, como os do mundo. As horas são em segundos desde
 # 1/1/1970 (UTC). Cada parte que falhar (fonte fora do ar) fica com a versão anterior, baixada da própria página.
 
 import csv
 import datetime
+import gzip
 import io
 import json
 import math
@@ -40,8 +45,8 @@ NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 LON = -180.0 + (np.arange(LARGURA) + 0.5) * 360.0 / LARGURA
 LAT = 90.0 - (np.arange(ALTURA) + 0.5) * 180.0 / ALTURA
 
-# Para calibrar o mundo: o pixel do canto de cima, na esquerda (no polo norte), de eventos.png vale 128 nos três canais.
-# O mundo lê ele para saber se a imagem chegou como cor (com a curva do sRGB) ou como número.
+# Para calibrar o mundo: o pixel do canto de cima, na esquerda (no polo norte), de eventos.png e de gelo.png vale 128 nos
+# três canais. O mundo lê ele para saber se a imagem chegou como cor (com a curva do sRGB) ou como número.
 CALIBRAGEM = 128
 
 
@@ -347,7 +352,10 @@ def sol():
     y, x = np.mgrid[0:lado, 0:lado]
     r = np.hypot(x + 0.5 - lado / 2, y + 0.5 - lado / 2) / (lado / 2)
     b[r > 1.0 / 1.01 + 0.002] = 0.0
-    Image.fromarray(b.clip(0, 255).astype(np.uint8), "L").save(os.path.join(SITE, "sol.jpg"), quality=90, optimize=True)
+    # Em cores (RGB), mesmo sendo cinza: o VRChat carrega uma imagem cinza como uma textura de um canal só, diferente
+    # do Unity, e a versão do mundo que lia as três cores mostrava o Sol verde e azul.
+    Image.fromarray(b.clip(0, 255).astype(np.uint8), "L").convert("RGB").save(os.path.join(SITE, "sol.jpg"), quality=90,
+                                                                               optimize=True)
     print("  Sol: disco com %.0f pixels de raio, centro em (%.0f, %.0f)" % (raio, cx, cy))
     return UNIX
 
@@ -603,6 +611,246 @@ def ciclones():
     return linhas
 
 
+# ----- Neve e gelo do mar (IMS, do U.S. National Ice Center, e Sea Ice Index, da NSIDC) -----
+
+NSIDC = "https://noaadata.apps.nsidc.org/NOAA/"
+AMOSTRAS = 3                     # cada pixel de gelo.png é a média de 3 x 3 pontos
+WGS84 = (6378137.0, 0.0818191908426)
+HUGHES = (6378273.0, math.sqrt(1.0 - (6356889.449 / 6378273.0) ** 2))   # o elipsoide da grade do Sea Ice Index
+MESES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def estereografica(lat, lon, padrao, meridiano, elipsoide):
+    """Projeção estereográfica polar no elipsoide (Snyder, 1987, equações 21-33 a 21-38): x e y em metros. "padrao" é
+    a latitude em que a escala é a certa (negativa no polo sul) e "meridiano", o que fica para baixo (no norte)."""
+    a, e = elipsoide
+    s = 1.0 if padrao > 0 else -1.0
+    f = np.radians(lat) * s
+    fc = math.radians(padrao) * s
+
+    def t(p):
+        return np.tan(np.pi / 4 - p / 2) / ((1 - e * np.sin(p)) / (1 + e * np.sin(p))) ** (e / 2)
+
+    mc = math.cos(fc) / math.sqrt(1 - e * e * math.sin(fc) ** 2)
+    rho = a * mc * t(f) / t(fc)
+    dl = np.radians(lon - meridiano) * s
+    return rho * np.sin(dl) * s, -rho * np.cos(dl) * s
+
+
+def pontos_do_mapa(linhas):
+    """A latitude e a longitude dos 3 x 3 pontos de cada pixel das linhas "linhas" de gelo.png."""
+    k = (np.arange(AMOSTRAS) + 0.5) / AMOSTRAS
+    lat = 90.0 - (np.repeat(linhas, AMOSTRAS) + np.tile(k, len(linhas))) * 180.0 / ALTURA
+    lon = -180.0 + (np.repeat(np.arange(LARGURA), AMOSTRAS) + np.tile(k, LARGURA)) * 360.0 / LARGURA
+    return np.meshgrid(lon, lat)
+
+
+def media_pixels(a, n_linhas):
+    return a.reshape(n_linhas, AMOSTRAS, LARGURA, AMOSTRAS).mean(axis=(1, 3))
+
+
+def arquivos(url, padrao):
+    return sorted(set(re.findall(padrao, baixar(url, 120).decode("utf-8", "replace"))))
+
+
+def ultimo_ims():
+    """O IMS de 4 km mais novo: neve, gelo do mar e dos lagos no hemisfério norte (sai uma vez por dia)."""
+    for ano in (AGORA.year, AGORA.year - 1):
+        nomes = arquivos(NSIDC + "G02156/4km/%d/" % ano, r"ims(\d{7})_00UTC_4km_v1\.3\.asc\.gz")
+        if nomes:
+            return nomes[-1]
+    raise ValueError("nenhum arquivo do IMS")
+
+
+def ultimo_sea_ice():
+    """O Sea Ice Index (a concentração do gelo do mar) mais novo do polo sul, de 25 km (sai um por dia)."""
+    for meses_atras in (0, 1):
+        mes = (AGORA.replace(day=1) - datetime.timedelta(days=28 * meses_atras)).replace(day=1)
+        pasta = "%d/%02d_%s/" % (mes.year, mes.month, MESES[mes.month - 1])
+        nomes = arquivos(NSIDC + "G02135/south/daily/geotiff/" + pasta, r"S_(\d{8})_concentration_v4\.0\.tif")
+        if nomes:
+            return nomes[-1], pasta
+    raise ValueError("nenhum arquivo do Sea Ice Index")
+
+
+def ler_ims(codigo):
+    """A grade do IMS (6144 x 6144, a linha 0 em cima): 0 fora do hemisfério, 1 água, 2 terra, 3 gelo, 4 neve."""
+    url = NSIDC + "G02156/4km/%s/ims%s_00UTC_4km_v1.3.asc.gz" % (codigo[:4], codigo)
+    linhas = [l.strip() for l in gzip.decompress(baixar(url)).split(b"\n")]
+    linhas = [l for l in linhas if len(l) == 6144 and l.isdigit()]
+    if len(linhas) != 6144:
+        raise ValueError("o IMS veio com %d linhas" % len(linhas))
+    return (np.frombuffer(b"".join(linhas), np.uint8) - 48).reshape(6144, 6144)[::-1]   # o arquivo começa embaixo
+
+
+def ler_sea_ice(nome, pasta):
+    """A concentração do gelo do mar do polo sul (332 x 316, de 0 a 1), com a costa e a terra preenchidas pelo mar mais
+    perto (a grade de 25 km chama de costa uma faixa que, nos mapas do mundo, ainda é mar; na terra, o mundo não usa)."""
+    dado = baixar(NSIDC + "G02135/south/daily/geotiff/%sS_%s_concentration_v4.0.tif" % (pasta, nome))
+    v = np.asarray(Image.open(io.BytesIO(dado)), np.uint16)
+    mar = v <= 1000                       # acima de 1000: 2530 costa, 2540 terra (e outros números, sem dado)
+    gelo = np.where(mar, v / 1000.0, 0.0)
+    for _ in range(40):                   # cada volta avança uma célula para dentro da terra
+        if mar.all():
+            break
+        soma = np.zeros_like(gelo)
+        n = np.zeros_like(gelo)
+        for dj, di in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            vizinho = np.roll(np.roll(mar, dj, 0), di, 1)
+            soma += np.where(vizinho, np.roll(np.roll(gelo, dj, 0), di, 1), 0.0)
+            n += vizinho
+        novos = ~mar & (n > 0)
+        gelo[novos] = soma[novos] / n[novos]
+        mar = mar | novos
+    return gelo
+
+
+def extensao(polo):
+    """A extensão do gelo do mar (milhões de km²) do último dia do Sea Ice Index e a média de 1981 a 2010 nesse dia
+    do ano."""
+    url = NSIDC + "G02135/%s/daily/data/%s_seaice_extent_" % ("north" if polo == "N" else "south", polo)
+    ultima = None
+    for linha in baixar(url + "daily_v4.0.csv").decode().splitlines():
+        p = [x.strip() for x in linha.split(",")]
+        if len(p) >= 4 and p[0].isdigit():
+            ultima = p
+    data = datetime.date(int(ultima[0]), int(ultima[1]), int(ultima[2]))
+    media = None
+    for linha in baixar(url + "climatology_1981-2010_v4.0.csv").decode().splitlines():
+        p = [x.strip() for x in linha.split(",")]
+        if len(p) >= 2 and p[0].isdigit() and int(p[0]) == min(data.timetuple().tm_yday, 365):
+            media = float(p[1])
+    return data, float(ultima[3]), media
+
+
+def gelo(antes):
+    """gelo.png e a linha "gelo". Os dois mudam uma vez por dia: com os mesmos arquivos de antes, fica o que tinha."""
+    codigo_ims = ultimo_ims()
+    nome_sul, pasta_sul = ultimo_sea_ice()
+    anterior_linha = linhas_anteriores(antes, ("gelo",))
+    if anterior_linha:
+        p = anterior_linha[0].split()
+        if p[2] == codigo_ims and p[3] == nome_sul and guardar("gelo.png"):
+            print("  o mesmo IMS (%s) e o mesmo Sea Ice Index (%s) de antes" % (codigo_ims, nome_sul))
+            return anterior_linha[0]
+
+    branco = np.zeros((ALTURA, LARGURA), np.float32)
+    tem = np.zeros((ALTURA, LARGURA), np.float32)
+    # O norte, do IMS (estereográfica polar de 4 km, verdadeira a 60° N, com o meridiano 80° O para baixo).
+    ims = ler_ims(codigo_ims)
+    for comeco in range(0, ALTURA // 2, 64):
+        linhas = np.arange(comeco, min(comeco + 64, ALTURA // 2))
+        lon, lat = pontos_do_mapa(linhas)
+        x, y = estereografica(lat, lon, 60.0, -80.0, WGS84)
+        c = np.clip(((x + 12288000.0) / 4000.0).astype(np.int32), 0, 6143)
+        r = np.clip(((12288000.0 - y) / 4000.0).astype(np.int32), 0, 6143)
+        classe = ims[r, c]
+        tem[linhas] = media_pixels((classe > 0).astype(np.float32), len(linhas))
+        branco[linhas] = media_pixels((classe >= 3).astype(np.float32), len(linhas))
+    # O sul, do Sea Ice Index (estereográfica polar de 25 km, verdadeira a 70° S, a grade da NSIDC), entre os centros
+    # das células. O mundo só usa no mar: a neve da terra, no sul, continua a dos mapas de cada mês.
+    sul = ler_sea_ice(nome_sul, pasta_sul)
+    altura_sul, largura_sul = sul.shape
+    comeco_sul = int(ALTURA * 0.7)   # de 36° S para baixo (a grade vai até uns 39° S)
+    for comeco in range(comeco_sul, ALTURA, 64):
+        linhas = np.arange(comeco, min(comeco + 64, ALTURA))
+        lon, lat = pontos_do_mapa(linhas)
+        x, y = estereografica(lat, lon, -70.0, 0.0, HUGHES)
+        c = (x + 3950000.0) / 25000.0 - 0.5
+        r = (4350000.0 - y) / 25000.0 - 0.5
+        dentro = (c >= 0) & (c <= largura_sul - 1) & (r >= 0) & (r <= altura_sul - 1)
+        c0 = np.clip(np.floor(c).astype(np.int32), 0, largura_sul - 2)
+        r0 = np.clip(np.floor(r).astype(np.int32), 0, altura_sul - 2)
+        fc = np.clip(c - c0, 0.0, 1.0)
+        fr = np.clip(r - r0, 0.0, 1.0)
+        valor = ((sul[r0, c0] * (1 - fc) + sul[r0, c0 + 1] * fc) * (1 - fr)
+                 + (sul[r0 + 1, c0] * (1 - fc) + sul[r0 + 1, c0 + 1] * fc) * fr)
+        tem[linhas] = media_pixels(dentro.astype(np.float32), len(linhas))
+        branco[linhas] = media_pixels(np.where(dentro, valor, 0.0).astype(np.float32), len(linhas))
+    rgb = np.stack([canal(branco), canal(tem), np.zeros((ALTURA, LARGURA), np.uint8)], axis=2)
+    rgb[0, 0, :] = CALIBRAGEM
+    Image.fromarray(rgb, "RGB").save(os.path.join(SITE, "gelo.png"), optimize=True)
+
+    dia_norte, norte, media_norte = extensao("N")
+    dia_sul, sul_km, media_sul = extensao("S")
+    hora_extensao = unix_de(min(dia_norte, dia_sul).isoformat() + " 12", "%Y-%m-%d %H")
+    print("  IMS %s, Sea Ice Index %s; gelo do mar em %s: norte %.2f (média %.2f), sul %.2f (média %.2f) milhões de km²"
+          % (codigo_ims, nome_sul, min(dia_norte, dia_sul), norte, media_norte, sul_km, media_sul))
+    return "gelo %d %s %s %d %.3f %.3f %.3f %.3f" % (UNIX, codigo_ims, nome_sul, hora_extensao, norte, media_norte,
+                                                    sul_km, media_sul)
+
+
+# ----- Asteroides (o que passa mais perto da Terra nos próximos dias, do JPL, da NASA) -----
+
+DISTANCIA_LUA_KM = 384400.0
+UA_KM = 149597870.7
+TT_MENOS_UTC = 69.184          # segundos: as horas do JPL são TDB (37 segundos intercalados mais 32,184)
+HORAS_ASTEROIDE = 13
+PASSO_ASTEROIDE = 1800
+
+
+def nome_asteroide(completo):
+    """ "(2026 XT4)" vira "2026 XT4"; "433 Eros (A898 PA)" vira "433 Eros"."""
+    n = " ".join(completo.split())
+    if n.startswith("(") and n.endswith(")"):
+        return n[1:-1]
+    return re.sub(r"\s*\([^)]*\)$", "", n)
+
+
+def jd_tdb(unix):
+    return (unix + TT_MENOS_UTC) / 86400.0 + 2440587.5
+
+
+def asteroide():
+    """O asteroide que passa mais perto da Terra (até 10 distâncias da Lua) entre 12 horas atrás e 7 dias para a frente,
+    da lista de aproximações do JPL (CNEOS), e a trajetória dele em volta do centro da Terra nas próximas 13 horas
+    (posição e velocidade de meia em meia hora, do Horizons; equatorial J2000, km e km/s)."""
+    q = urllib.parse.urlencode({"date-min": (AGORA - datetime.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%S"),
+                                "date-max": (AGORA + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S"),
+                                "dist-max": "10LD", "fullname": "true", "diameter": "true"})
+    dados = json.loads(baixar("https://ssd-api.jpl.nasa.gov/cad.api?" + q))
+    if not int(dados.get("count", 0)):
+        print("  nenhum asteroide a menos de 10 distâncias da Lua")
+        return []
+    lista = [dict(zip(dados["fields"], r)) for r in dados["data"]]
+    perto = min(lista, key=lambda a: float(a["dist"]))
+    nome = nome_asteroide(perto["fullname"])
+    hora = unix_de(perto["cd"], "%Y-%b-%d %H:%M") - TT_MENOS_UTC
+    km = float(perto["dist"]) * UA_KM
+    velocidade = float(perto["v_rel"])
+    h = float(perto["h"])
+    if perto.get("diameter"):
+        menor = maior = float(perto["diameter"]) * 1000.0
+    else:
+        # Pelo brilho (H), com a refletividade de 25% (os claros, menores) a 5% (os escuros, maiores).
+        menor, maior = (1329000.0 / math.sqrt(p) * 10.0 ** (-h / 5.0) for p in (0.25, 0.05))
+    print("  %s passa a %.2f distâncias da Lua em %s UTC, a %.1f km/s, com %.0f a %.0f m (de %d asteroides)" % (
+        nome, km / DISTANCIA_LUA_KM, datetime.datetime.fromtimestamp(hora, datetime.timezone.utc).strftime("%d/%m %H:%M"),
+        velocidade, menor, maior, len(lista)))
+
+    estados = []
+    inicio = math.floor(UNIX / PASSO_ASTEROIDE) * PASSO_ASTEROIDE
+    try:
+        des = perto["des"]
+        q = urllib.parse.urlencode({"format": "json", "COMMAND": "'%s'" % (des + ";" if des.isdigit() else "DES=%s;" % des),
+                                    "EPHEM_TYPE": "VECTORS", "CENTER": "'500@399'", "REF_PLANE": "'FRAME'",
+                                    "START_TIME": "'JD %.8f'" % jd_tdb(inicio),
+                                    "STOP_TIME": "'JD %.8f'" % jd_tdb(inicio + HORAS_ASTEROIDE * 3600),
+                                    "STEP_SIZE": "'%d m'" % (PASSO_ASTEROIDE // 60), "OUT_UNITS": "'KM-S'",
+                                    "VEC_TABLE": "'2'", "CSV_FORMAT": "'YES'", "OBJ_DATA": "'NO'"})
+        texto = json.loads(baixar("https://ssd.jpl.nasa.gov/api/horizons.api?" + q))["result"]
+        tabela = texto[texto.index("$$SOE") + 5:texto.index("$$EOE")]
+        for linha in tabela.strip().splitlines():
+            p = [x.strip() for x in linha.split(",")]
+            estados.append("%.3f %.3f %.3f %.6f %.6f %.6f" % tuple(float(x) for x in p[2:8]))
+        print("  trajetória do Horizons: %d pontos de %d em %d s" % (len(estados), PASSO_ASTEROIDE, PASSO_ASTEROIDE))
+    except Exception as erro:
+        print("  sem a trajetória do Horizons:", repr(erro))
+        estados = []
+    return ["asteroide %d %.0f %.2f %.2f %.0f %.0f %d %d %d %s" % (hora, km, velocidade, h, menor, maior, inicio,
+                                                                    PASSO_ASTEROIDE, len(estados), nome)] + estados
+
+
 # ----- Tudo junto -----
 
 def parte(nome, funcao, *args):
@@ -622,14 +870,12 @@ def linhas_anteriores(texto, prefixos):
     i = 0
     while i < len(linhas):
         l = linhas[i]
-        if l.startswith("iss ") and "iss" in prefixos:
-            n = int(l.split()[3])
+        p = l.split(" ")
+        # As trajetórias: a linha da ISS e a do asteroide dizem quantos pontos vêm embaixo delas.
+        n = int(p[3]) if p[0] == "iss" else int(p[9]) if p[0] == "asteroide" else 0
+        if p[0] in prefixos:
             saida += linhas[i:i + n + 1]
-            i += n + 1
-            continue
-        if l.split(" ")[0] in prefixos and l.split(" ")[0] != "iss":
-            saida.append(l)
-        i += 1
+        i += n + 1
     return saida
 
 
@@ -712,6 +958,19 @@ def main():
     linhas_ciclones = parte("Ciclones", ciclones)
     if linhas_ciclones is None:
         linhas_ciclones = linhas_anteriores(antes, ("ciclone",))
+    # O asteroide: de 3 em 3 horas (a trajetória cobre 13 horas), ou de meia em meia enquanto não tem nenhum.
+    linhas_asteroide = linhas_anteriores(antes, ("asteroide",))
+    if AGORA.hour % 3 == 0 and AGORA.minute < 30 or not linhas_asteroide:
+        novas = parte("Asteroide", asteroide)
+        if novas is not None:
+            linhas_asteroide = novas
+    linha_gelo = parte("Neve e gelo do mar", gelo, antes)
+    if linha_gelo is None:
+        linhas_gelo = linhas_anteriores(antes, ("gelo",))
+        if not guardar("gelo.png"):
+            linhas_gelo = []
+    else:
+        linhas_gelo = [linha_gelo]
 
     with open(os.path.join(SITE, "agora.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write("oasis 1 %d\n" % UNIX)
@@ -720,7 +979,7 @@ def main():
         for nome in ("nuvens", "eventos", "sol"):
             if nome in horas:
                 f.write("%s %d\n" % (nome, horas[nome]))
-        for linha in linhas_iss + linhas_cometas + linhas_clima + linhas_ciclones:
+        for linha in linhas_iss + linhas_cometas + linhas_clima + linhas_ciclones + linhas_gelo + linhas_asteroide:
             f.write(linha + "\n")
         f.write("fim\n")
     for nome in sorted(os.listdir(SITE)):
