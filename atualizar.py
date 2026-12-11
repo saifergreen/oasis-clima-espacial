@@ -1,0 +1,598 @@
+# OASIS - os dados de agora para o mundo OASIS Observatory, no VRChat (README.md). Roda de meia em meia hora no GitHub
+# Actions e grava a pasta "site", que vira a página do repositório:
+#
+#   kp.txt       o índice Kp (o formato antigo, que a versão do mundo de 10/12/2026 lê): "<Kp x 100> <hora>".
+#   agora.txt    o texto que o mundo lê: o Kp, a hora de cada imagem, a trajetória da ISS e as órbitas dos cometas.
+#   nuvens.jpg   as nuvens do mundo inteiro (2048 x 1024, mapa-múndi), do infravermelho dos satélites geoestacionários.
+#   eventos.png  2048 x 1024, mapa-múndi: no vermelho a aurora (OVATION), no verde as queimadas (FIRMS) e no azul os
+#                relâmpagos (GLM, mais os estimados pelas nuvens fora da vista do GLM).
+#   sol.jpg      o Sol de agora em luz visível (SDO/HMI), 512 x 512, com o disco encostando nas bordas.
+#
+# Os mapas-múndi têm a longitude -180° na esquerda e o norte em cima, como os do mundo. As horas são em segundos desde
+# 1/1/1970 (UTC). Cada parte que falhar (fonte fora do ar) fica com a versão anterior, baixada da própria página.
+
+import csv
+import datetime
+import io
+import json
+import math
+import os
+import sys
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+import netCDF4
+import numpy as np
+from PIL import Image
+
+PAGINA = "https://saifergreen.github.io/oasis-clima-espacial/"
+SITE = "site"
+LARGURA, ALTURA = 2048, 1024
+AGORA = datetime.datetime.now(datetime.timezone.utc)
+UNIX = AGORA.timestamp()
+NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+
+# Onde o mundo põe a imagem: o centro de cada pixel (graus).
+LON = -180.0 + (np.arange(LARGURA) + 0.5) * 360.0 / LARGURA
+LAT = 90.0 - (np.arange(ALTURA) + 0.5) * 180.0 / ALTURA
+
+# Para calibrar o mundo: o pixel do canto de cima, na esquerda (no polo norte), de eventos.png vale 128 nos três canais.
+# O mundo lê ele para saber se a imagem chegou como cor (com a curva do sRGB) ou como número.
+CALIBRAGEM = 128
+
+
+def baixar(url, timeout=180):
+    with urllib.request.urlopen(url, timeout=timeout) as resposta:
+        return resposta.read()
+
+
+def listar_s3(balde, prefixo):
+    url = "https://%s.s3.amazonaws.com/?list-type=2&prefix=%s" % (balde, urllib.parse.quote(prefixo))
+    raiz = ET.fromstring(baixar(url))
+    return [c.find("s3:Key", NS).text for c in raiz.findall("s3:Contents", NS)]
+
+
+def anterior(nome):
+    """O arquivo que está na página agora (para uma parte que falhou continuar com o que tinha)."""
+    try:
+        return baixar(PAGINA + nome, 60)
+    except Exception as erro:
+        print("  sem a versão anterior de", nome, erro)
+        return None
+
+
+def unix_de(texto, formato):
+    return datetime.datetime.strptime(texto, formato).replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+# ----- Kp -----
+
+def kp():
+    dados = json.loads(baixar("https://services.swpc.noaa.gov/json/planetary_k_index_1m.json"))
+    hora = lambda d: unix_de(d["time_tag"], "%Y-%m-%dT%H:%M:%S")
+    ultima = max(hora(d) for d in dados)
+    valores = [float(d["estimated_kp"]) for d in dados if hora(d) > ultima - 1800.0]   # média dos últimos 30 minutos
+    valor = sum(valores) / len(valores)
+    if not 0.0 <= valor <= 9.0:
+        raise ValueError("Kp fora de 0 a 9: %r" % valor)
+    print("  Kp %.2f (média de %d minutos)" % (valor, len(valores)))
+    return round(valor * 100), int(ultima)
+
+
+# ----- Nuvens (GMGSI: o mosaico dos satélites geoestacionários da NOAA, em infravermelho) -----
+
+def nuvens():
+    """Devolve a imagem das nuvens (0 a 1), a temperatura do topo delas (K, NaN fora da vista dos satélites) e a hora."""
+    chave = None
+    for horas in range(0, 4):
+        h = AGORA - datetime.timedelta(hours=horas)
+        lista = sorted(listar_s3("noaa-gmgsi-pds", h.strftime("GMGSI_LW/%Y/%m/%d/%H/")))
+        if lista:
+            chave = lista[-1]
+            break
+    if chave is None:
+        raise RuntimeError("nenhum mosaico GMGSI nas últimas 4 horas")
+    ds = netCDF4.Dataset("gmgsi", memory=baixar("https://noaa-gmgsi-pds.s3.amazonaws.com/" + chave))
+    dado = np.ma.filled(np.ma.asarray(ds.variables["data"][0]).astype(np.float32), np.nan)
+    lat = np.ma.filled(np.ma.asarray(ds.variables["lat"][:]).astype(np.float32), np.nan)
+    lon = np.ma.filled(np.ma.asarray(ds.variables["lon"][:]).astype(np.float32), np.nan)
+    hora = float(ds.variables["time"][0])
+    ds.close()
+    print("  %s: %s, valores %.1f a %.1f; lat %.2f a %.2f (varia %.4f nas colunas), lon %.2f a %.2f (varia %.4f nas linhas)"
+          % (chave.split("/")[-1], dado.shape, np.nanmin(dado), np.nanmax(dado), np.nanmin(lat), np.nanmax(lat),
+             np.nanmax(np.nanstd(lat, axis=1)), np.nanmin(lon), np.nanmax(lon), np.nanmax(np.nanstd(lon, axis=0))))
+
+    # A grade é retangular: a latitude muda só com a linha e a longitude só com a coluna.
+    lat_linhas = np.nanmedian(lat, axis=1)
+    lon_colunas = np.nanmedian(lon, axis=0)
+    if lat_linhas[0] > lat_linhas[-1]:
+        lat_linhas = lat_linhas[::-1]
+        dado = dado[::-1]
+    ordem = np.argsort(lon_colunas)
+    lon_colunas = lon_colunas[ordem]
+    dado = dado[:, ordem]
+    # Para cada pixel da saída, o vizinho mais perto na grade (as linhas fora da grade ficam sem dado).
+    linha = np.searchsorted(lat_linhas, LAT).clip(1, len(lat_linhas) - 1)
+    linha -= (LAT - lat_linhas[linha - 1] < lat_linhas[linha] - LAT)
+    coluna = np.searchsorted(lon_colunas, LON).clip(1, len(lon_colunas) - 1)
+    coluna -= (LON - lon_colunas[coluna - 1] < lon_colunas[coluna] - LON)
+    contagem = dado[linha][:, coluna]
+    fora = (LAT < lat_linhas[0] - 0.1) | (LAT > lat_linhas[-1] + 0.1)
+    contagem[fora, :] = np.nan
+    # Os números vão de 0 a 255 na escala de 8 bits da NOAA para o infravermelho (o "modo A" do GOES): quanto maior,
+    # mais frio; 176 = 242 K, com 1 K por número de 163 K (255) a 242 K e 0,5 K por número de 242 K a 330 K (0).
+    temperatura = np.where(contagem >= 176.0, 418.0 - contagem, (660.0 - contagem) / 2.0)
+    print("  temperatura: %.0f a %.0f K; percentis 5, 50 e 95: %s" % (
+        np.nanmin(temperatura), np.nanmax(temperatura), np.round(np.nanpercentile(temperatura, [5, 50, 95]))))
+
+    # Nuvem pela temperatura do topo, comparada com a do chão sem nuvem naquela latitude (mais quente nos trópicos).
+    # As nuvens altas (frias) ficam brancas e grossas; as baixas, que quase têm a temperatura do chão, ficam fracas.
+    chao = np.minimum(np.nanpercentile(temperatura, 85, axis=1), 301.0)   # o mar mais quente tem uns 30 °C
+    chao = np.where(np.isnan(chao), 260.0, chao)
+    chao = np.convolve(np.pad(chao, 20, mode="edge"), np.ones(41) / 41.0, mode="same")[20:-20]
+    frio = chao[:, None] - temperatura
+    cobertura = np.clip((frio - 6.0) / 45.0, 0.0, 1.0) ** 0.8
+    # Fora da vista dos satélites (perto dos polos, e onde faltar um satélite) entram as nuvens desenhadas do mundo
+    # (nuvens_desenhadas.jpg, as mesmas da versão sem internet), misturadas devagar na beirada. Depois de uns 58° de
+    # latitude os satélites veem a Terra muito de lado (o infravermelho fica frio demais e parece nuvem): ali as
+    # desenhadas entram aos poucos, e a partir de 70° ficam sozinhas.
+    valido = ~np.isnan(cobertura)
+    peso = np.clip((media_caixa(valido.astype(np.float32), 40) - 0.5) * 2.0, 0.0, 1.0) * valido
+    peso *= np.clip((70.0 - np.abs(LAT)) / 12.0, 0.0, 1.0)[:, None]
+    desenhadas = np.asarray(Image.open("nuvens_desenhadas.jpg").convert("L"), np.float32) / 255.0
+    cobertura = np.nan_to_num(cobertura, nan=0.0) * peso + desenhadas * (1.0 - peso)
+    print("  nuvens: chão de %.0f K (trópicos) a %.0f K (alto das latitudes); %.0f%% do mapa com dado"
+          % (chao[ALTURA // 2], chao[ALTURA // 10], 100.0 * np.mean(valido)))
+    return cobertura, temperatura, hora
+
+
+def media_caixa(a, raio):
+    """Média num quadrado de (2 raio + 1) pixels de lado (a longitude dá a volta; nas pontas de cima e de baixo, repete
+    a beirada)."""
+    n = 2 * raio + 1
+    b = np.concatenate([a[:, -raio:], a, a[:, :raio]], axis=1)
+    s = np.cumsum(np.pad(b, ((0, 0), (1, 0))), axis=1)
+    b = (s[:, n:] - s[:, :-n]) / n
+    b = np.pad(b, ((raio, raio), (0, 0)), mode="edge")
+    s = np.cumsum(np.pad(b, ((1, 0), (0, 0))), axis=0)
+    return (s[n:] - s[:-n]) / n
+
+
+def gravar_nuvens(cobertura):
+    Image.fromarray((np.clip(cobertura, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), "L").save(
+        os.path.join(SITE, "nuvens.jpg"), quality=88, optimize=True)
+
+
+# ----- Aurora (OVATION, da NOAA) -----
+
+POLO_LAT, POLO_LON = 80.79, -72.76   # o polo geomagnético norte do World Magnetic Model 2025 (NOAA NCEI)
+
+
+def aurora():
+    dados = json.loads(baixar("https://services.swpc.noaa.gov/json/ovation_aurora_latest.json"))
+    c = np.array(dados["coordinates"], dtype=np.float32)
+    grade = np.zeros((181, 360), np.float32)   # [latitude + 90, longitude 0 a 359]
+    grade[np.round(c[:, 1]).astype(int) + 90, np.round(c[:, 0]).astype(int) % 360] = c[:, 2]
+    # Para a grade do mundo, ligando os pontos (a longitude dá a volta).
+    lon = np.mod(LON, 360.0)
+    i0 = np.floor(lon).astype(int) % 360
+    i1 = (i0 + 1) % 360
+    fx = (lon - np.floor(lon))[None, :]
+    lat = LAT + 90.0
+    j0 = np.floor(lat).astype(int).clip(0, 180)
+    j1 = (j0 + 1).clip(0, 180)
+    fy = (lat - np.floor(lat))[:, None]
+    a = grade[j0][:, i0] * (1 - fx) + grade[j0][:, i1] * fx
+    b = grade[j1][:, i0] * (1 - fx) + grade[j1][:, i1] * fx
+    valor = a * (1 - fy) + b * fy
+    # O OVATION às vezes traz valores fracos longe de qualquer aurora possível (no equador e numa faixa em volta de
+    # 45° S no Pacífico): só vale a partir de uns 45° de latitude magnética (o polo do WMM2025, o mesmo do mundo).
+    plat, plon = math.radians(POLO_LAT), math.radians(POLO_LON)
+    la, lo = np.radians(LAT)[:, None], np.radians(LON)[None, :]
+    magnetica = np.degrees(np.arcsin(np.sin(la) * math.sin(plat) + np.cos(la) * math.cos(plat) * np.cos(lo - plon)))
+    valor *= np.clip((np.abs(magnetica) - 42.0) / 8.0, 0.0, 1.0)
+    hora = unix_de(dados["Observation Time"], "%Y-%m-%dT%H:%M:%SZ")
+    print("  OVATION de %s (previsão para %s): até %.0f" % (dados["Observation Time"], dados["Forecast Time"], valor.max()))
+    return valor, hora   # 0 a 100 (a chance de ver aurora, que a NOAA diz ser proporcional ao brilho)
+
+
+# ----- Queimadas (FIRMS, da NASA: VIIRS dos satélites NOAA-20 e NOAA-21, últimas 24 horas) -----
+
+FIRMS = ("https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_Global_24h.csv",
+         "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-21-viirs-c2/csv/J2_VIIRS_C2_Global_24h.csv")
+
+
+def queimadas():
+    """A força do fogo (MW, a FRP somada) em cada pixel do mapa."""
+    soma = np.zeros((ALTURA, LARGURA), np.float64)
+    lidos = 0
+    for url in FIRMS:
+        try:
+            texto = baixar(url).decode("utf-8", "replace")
+        except Exception as erro:
+            print("  falhou", url.split("/")[-1], erro)
+            continue
+        satelite = 0
+        for r in csv.DictReader(io.StringIO(texto)):
+            if r.get("confidence", "") in ("l", "low"):
+                continue
+            try:
+                lat, lon, frp = float(r["latitude"]), float(r["longitude"]), float(r["frp"])
+            except (KeyError, ValueError):
+                continue
+            j = min(int((90.0 - lat) / 180.0 * ALTURA), ALTURA - 1)
+            i = min(int((lon + 180.0) / 360.0 * LARGURA), LARGURA - 1)
+            soma[j, i] += max(frp, 0.0)
+            satelite += 1
+        lidos += 1
+        print("  %s: %d focos" % (url.split("/")[-1], satelite))
+    if lidos == 0:
+        raise RuntimeError("nenhum arquivo do FIRMS")
+    return soma / lidos   # média dos satélites lidos (cada um passa duas vezes por dia)
+
+
+# ----- Relâmpagos (GLM dos satélites GOES-19 e GOES-18, da NOAA) -----
+
+SATELITES_GLM = (("noaa-goes19", "G19"), ("noaa-goes18", "G18"))
+MINUTOS_GLM = 30
+
+
+def relampagos(temperatura):
+    """Relâmpagos por segundo em cada pixel: os vistos pelo GLM nos últimos 30 minutos e, fora da vista dele, os
+    estimados pelas nuvens de tempestade (topos bem frios), na mesma proporção que o GLM mostra dentro da vista dele.
+    Onde os dois satélites enxergam, vale o maior dos dois (o mesmo relâmpago aparece nos dois)."""
+    taxa = np.zeros((ALTURA, LARGURA), np.float64)
+    vista = np.zeros((ALTURA, LARGURA), bool)
+    inicio = AGORA - datetime.timedelta(minutes=MINUTOS_GLM)
+    for balde, sigla in SATELITES_GLM:
+        chaves = []
+        for horas in (1, 0):
+            h = AGORA - datetime.timedelta(hours=horas)
+            chaves += listar_s3(balde, h.strftime("GLM-L2-LCFA/%Y/%j/%H/"))
+        chaves = [k for k in chaves if datetime.datetime.strptime(k.split("_s")[1][:13], "%Y%j%H%M%S").replace(
+            tzinfo=datetime.timezone.utc) >= inicio]
+        conta = np.zeros((ALTURA, LARGURA), np.float64)
+        lidos = 0
+        centro = None
+        for k in chaves:
+            try:
+                ds = netCDF4.Dataset("glm", memory=baixar("https://%s.s3.amazonaws.com/%s" % (balde, k)))
+            except Exception as erro:
+                print("  falhou", k, erro)
+                continue
+            if centro is None:
+                centro = float(ds.variables["nominal_satellite_subpoint_lon"][...])
+            lat = np.asarray(ds.variables["flash_lat"][:], np.float64)
+            lon = np.asarray(ds.variables["flash_lon"][:], np.float64)
+            boa = np.asarray(ds.variables["flash_quality_flag"][:]) == 0
+            ds.close()
+            lat, lon = lat[boa], lon[boa]
+            j = np.clip(((90.0 - lat) / 180.0 * ALTURA).astype(int), 0, ALTURA - 1)
+            i = np.clip(((lon + 180.0) / 360.0 * LARGURA).astype(int), 0, LARGURA - 1)
+            np.add.at(conta, (j, i), 1.0)
+            lidos += 1
+        if lidos == 0 or centro is None:
+            print("  %s: nada nos últimos %d minutos" % (sigla, MINUTOS_GLM))
+            continue
+        taxa = np.maximum(taxa, conta / (lidos * 20.0))   # cada arquivo tem 20 segundos
+        # A vista do GLM: até uns 52° do ponto embaixo do satélite (a borda do campo dele).
+        la, lo = np.radians(LAT)[:, None], np.radians(LON - centro)[None, :]
+        vista |= np.cos(la) * np.cos(lo) > math.cos(math.radians(52.0))
+        print("  %s (%.1f°): %d arquivos, %.1f relâmpagos por segundo" % (sigla, centro, lidos, conta.sum() / (lidos * 20.0)))
+    if not vista.any():
+        raise RuntimeError("nenhum arquivo do GLM")
+    # Espalha um pouco (o GLM vê em pixels de uns 8 km; a nuvem acesa é maior que o ponto do relâmpago).
+    taxa = borrar(taxa, 1)
+
+    if temperatura is not None:
+        # Fora da vista: pelas nuvens de tempestade (topo mais frio que uns 225 K). Só até 55° de latitude: mais perto
+        # dos polos, o chão gelado do inverno fica tão frio quanto o topo delas.
+        tempestade = np.clip((225.0 - np.nan_to_num(temperatura, nan=300.0)) / 25.0, 0.0, 1.0) ** 2
+        tempestade[np.abs(LAT) > 55.0, :] = 0.0
+        dentro = vista & ~np.isnan(temperatura)
+        peso = tempestade[dentro].sum()
+        if peso > 0:
+            fator = taxa[dentro].sum() / peso
+            estimada = borrar(tempestade * fator, 1)
+            taxa = np.where(vista, taxa, estimada)
+            print("  fora da vista do GLM: %.1f relâmpagos por segundo estimados" % estimada[~vista].sum())
+    print("  total: %.1f relâmpagos por segundo (no mundo real são uns 45)" % taxa.sum())
+    return taxa
+
+
+def borrar(a, raio):
+    """Média dos vizinhos (a longitude dá a volta)."""
+    soma = np.zeros_like(a)
+    n = 0
+    for dj in range(-raio, raio + 1):
+        linhas = np.roll(a, dj, axis=0)
+        for di in range(-raio, raio + 1):
+            soma += np.roll(linhas, di, axis=1)
+            n += 1
+    return soma / n
+
+
+def canal(valor):
+    return (np.clip(valor, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+
+
+def gravar_eventos(r, g, b):
+    rgb = np.stack([r, g, b], axis=2)
+    rgb[0, 0, :] = CALIBRAGEM
+    Image.fromarray(rgb, "RGB").save(os.path.join(SITE, "eventos.png"), optimize=True)
+
+
+# ----- Sol (SDO/HMI, da NASA: o intensitygrama, a foto em luz visível, com as manchas) -----
+
+def sol():
+    imagem = Image.open(io.BytesIO(baixar("https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_HMII.jpg"))).convert("L")
+    a = np.asarray(imagem, np.float32)
+    # O disco: os pixels claros. O centro e o raio saem da área e do centro de massa deles.
+    claro = a > 0.25 * np.percentile(a, 99)
+    claro[int(a.shape[0] * 0.92):, :] = False    # embaixo fica o texto com a data
+    n = claro.sum()
+    yy, xx = np.nonzero(claro)
+    cy, cx = yy.mean(), xx.mean()
+    raio = math.sqrt(n / math.pi)
+    lado = 512
+    # Recorta o quadrado do disco (com 1% de folga) e reduz.
+    m = raio * 1.01
+    recorte = imagem.crop((int(round(cx - m)), int(round(cy - m)), int(round(cx + m)), int(round(cy + m))))
+    recorte = recorte.resize((lado, lado), Image.LANCZOS)
+    b = np.asarray(recorte, np.float32)
+    y, x = np.mgrid[0:lado, 0:lado]
+    r = np.hypot(x + 0.5 - lado / 2, y + 0.5 - lado / 2) / (lado / 2)
+    b[r > 1.0 / 1.01 + 0.002] = 0.0
+    Image.fromarray(b.clip(0, 255).astype(np.uint8), "L").save(os.path.join(SITE, "sol.jpg"), quality=90, optimize=True)
+    print("  Sol: disco com %.0f pixels de raio, centro em (%.0f, %.0f)" % (raio, cx, cy))
+    return UNIX
+
+
+# ----- ISS (a trajetória oficial, do controle da missão em Houston) -----
+
+HORAS_ISS = 12
+
+
+def iss():
+    texto = baixar("https://nasa-public-data.s3.amazonaws.com/iss-coords/current/ISS_OEM/ISS.OEM_J2K_EPH.txt").decode()
+    pontos = []
+    for linha in texto.splitlines():
+        p = linha.split()
+        if len(p) == 7 and p[0][:4].isdigit() and "T" in p[0]:
+            pontos.append((unix_de(p[0][:19], "%Y-%m-%dT%H:%M:%S"), p[1:]))
+    pontos.sort()
+    # Do ponto antes de agora até HORAS_ISS horas depois.
+    inicio = max(i for i, (t, _) in enumerate(pontos) if t <= UNIX) if pontos[0][0] <= UNIX else 0
+    pontos = [p for p in pontos[inicio:] if p[0] <= UNIX + HORAS_ISS * 3600.0 + 300.0]
+    passo = pontos[1][0] - pontos[0][0]
+    if any(abs(b[0] - a[0] - passo) > 0.5 for a, b in zip(pontos, pontos[1:])):
+        raise ValueError("a trajetória da ISS não tem passo igual")
+    linhas = ["iss %d %d %d" % (pontos[0][0], passo, len(pontos))]
+    for _, v in pontos:
+        linhas.append("%.3f %.3f %.3f %.6f %.6f %.6f" % tuple(float(x) for x in v))
+    print("  ISS: %d pontos de %d em %d s, de %s" % (len(pontos), passo, passo,
+          datetime.datetime.fromtimestamp(pontos[0][0], datetime.timezone.utc).isoformat()))
+    return linhas
+
+
+# ----- Cometas (as órbitas do banco de dados de pequenos corpos do JPL, da NASA) -----
+
+MAGNITUDE_COMETAS = 15.0     # os que ficam mais brilhantes que isso nos próximos 30 dias (no telescópio)
+MAXIMO_COMETAS = 12
+DIA_J2000 = 2451545.0
+OBLIQUIDADE = math.radians(23.4392911)
+
+
+def posicao_terra(jd):
+    """A Terra em volta do Sol (UA, eclíptica J2000), pelos elementos de Standish, como no mundo (Ceu.cs)."""
+    t = (jd - DIA_J2000) / 36525.0
+    a = 1.00000261 + 0.00000562 * t
+    e = 0.01671123 - 0.00004392 * t
+    lon = math.radians(100.46457166 + 35999.37244981 * t)
+    peri = math.radians(102.93768193 + 0.32327364 * t)
+    m = math.remainder(lon - peri, 2 * math.pi)
+    ex = m + e * math.sin(m)
+    for _ in range(10):
+        ex -= (ex - e * math.sin(ex) - m) / (1 - e * math.cos(ex))
+    x, y = a * (math.cos(ex) - e), a * math.sqrt(1 - e * e) * math.sin(ex)
+    return (math.cos(peri) * x - math.sin(peri) * y, math.sin(peri) * x + math.cos(peri) * y, 0.0)
+
+
+def posicao_cometa(el, jd):
+    """Posição em volta do Sol (UA, eclíptica J2000) pela órbita (dois corpos, variável universal)."""
+    e, q, inc, no, w, tp = el
+    k = 0.01720209895   # constante de Gauss
+    dt = jd - tp
+    if abs(1 - e) < 1e-7:
+        e = 1.0 - 1e-7 if e < 1 else 1.0 + 1e-7
+    if e < 1.0:
+        a = q / (1 - e)
+        m = k * dt / a ** 1.5
+        m = math.remainder(m, 2 * math.pi)
+        ex = m if e < 0.8 else math.pi * (1 if m >= 0 else -1)
+        for _ in range(60):
+            ex -= (ex - e * math.sin(ex) - m) / (1 - e * math.cos(ex))
+        x, y = a * (math.cos(ex) - e), a * math.sqrt(1 - e * e) * math.sin(ex)
+    else:
+        a = q / (e - 1)
+        m = k * dt / a ** 1.5
+        h = math.asinh(m / e) if abs(m) > 0 else 0.0
+        for _ in range(80):
+            h -= (e * math.sinh(h) - h - m) / (e * math.cosh(h) - 1)
+        x, y = a * (e - math.cosh(h)), a * math.sqrt(e * e - 1) * math.sinh(h)
+    cw, sw, cn, sn = math.cos(w), math.sin(w), math.cos(no), math.sin(no)
+    ci, si = math.cos(inc), math.sin(inc)
+    return ((cw * cn - sw * sn * ci) * x + (-sw * cn - cw * sn * ci) * y,
+            (cw * sn + sw * cn * ci) * x + (-sw * sn + cw * cn * ci) * y,
+            sw * si * x + cw * si * y)
+
+
+def magnitude_cometa(el, m1, k1, jd):
+    c = posicao_cometa(el, jd)
+    t = posicao_terra(jd)
+    r = math.sqrt(sum(v * v for v in c))
+    delta = math.sqrt(sum((a - b) ** 2 for a, b in zip(c, t)))
+    return m1 + 5.0 * math.log10(delta) + k1 * math.log10(r)
+
+
+def cometas():
+    q = urllib.parse.urlencode({"fields": "full_name,e,q,i,om,w,tp,epoch,M1,K1", "sb-kind": "c", "full-prec": "true",
+                                "sb-cdata": json.dumps({"AND": ["q|LT|6", "M1|DF", "K1|DF"]})})
+    dados = json.loads(baixar("https://ssd-api.jpl.nasa.gov/sbdb_query.api?" + q))
+    jd = UNIX / 86400.0 + 2440587.5
+    lista = []
+    todos = []
+    velhos = 0
+    for nome, e, qq, i, om, w, tp, epoca, m1, k1 in dados["data"]:
+        try:
+            el = (float(e), float(qq), math.radians(float(i)), math.radians(float(om)), math.radians(float(w)), float(tp))
+            m1, k1, epoca = float(m1), float(k1), float(epoca)
+        except (TypeError, ValueError):
+            continue
+        if abs(epoca - jd) > 800:   # órbita velha: o cometa pode ter mudado de órbita perto de Júpiter
+            velhos += 1
+            continue
+        agora = magnitude_cometa(el, m1, k1, jd)
+        melhor = min(magnitude_cometa(el, m1, k1, jd + d) for d in range(0, 31, 3))
+        todos.append((agora, " ".join(nome.split())))
+        if melhor < MAGNITUDE_COMETAS:
+            lista.append((agora, " ".join(nome.split()), e, qq, i, om, w, tp, m1, k1))
+    todos.sort()
+    print("  %d cometas do JPL, %d com a órbita velha; os mais brilhantes agora: %s" % (
+        len(dados["data"]), velhos, ", ".join("%s %.1f" % (n, m) for m, n in todos[:6])))
+    lista.sort()
+    lista = lista[:MAXIMO_COMETAS]
+    for c in lista:
+        print("  cometa %-40s magnitude agora %.1f" % (c[1], c[0]))
+    if not lista:
+        print("  nenhum cometa mais brilhante que %.0f nos próximos 30 dias" % MAGNITUDE_COMETAS)
+    return ["cometa %s;%s;%s;%s;%s;%s;%s;%s;%s" % c[1:] for c in lista]
+
+
+# ----- Tudo junto -----
+
+def parte(nome, funcao, *args):
+    print(nome)
+    try:
+        return funcao(*args)
+    except Exception as erro:
+        print("  FALHOU:", repr(erro))
+        return None
+
+
+def linhas_anteriores(texto, prefixos):
+    if texto is None:
+        return []
+    linhas = texto.decode("utf-8", "replace").splitlines()
+    saida = []
+    i = 0
+    while i < len(linhas):
+        l = linhas[i]
+        if l.startswith("iss ") and "iss" in prefixos:
+            n = int(l.split()[3])
+            saida += linhas[i:i + n + 1]
+            i += n + 1
+            continue
+        if l.split(" ")[0] in prefixos and l.split(" ")[0] != "iss":
+            saida.append(l)
+        i += 1
+    return saida
+
+
+def main():
+    os.makedirs(SITE, exist_ok=True)
+    antes = anterior("agora.txt")
+    horas = {}
+    for linha in (antes.decode().splitlines() if antes else []):
+        p = linha.split()
+        if len(p) == 2 and p[0] in ("nuvens", "eventos", "sol"):
+            horas[p[0]] = int(p[1])
+
+    k = parte("Kp", kp)
+    if k is None and antes:
+        for linha in antes.decode().splitlines():
+            if linha.startswith("kp "):
+                k = tuple(int(x) for x in linha.split()[1:3])
+    if k is not None:
+        with open(os.path.join(SITE, "kp.txt"), "w") as f:
+            f.write("%d %d\n" % k)
+
+    resultado = parte("Nuvens", nuvens)
+    temperatura = None
+    if resultado is not None:
+        cobertura, temperatura, hora_nuvens = resultado
+        horas["nuvens"] = int(hora_nuvens)
+        gravar_nuvens(cobertura)
+    else:
+        guardar("nuvens.jpg")
+
+    # eventos.png: cada canal com a sua fonte. O que falhar continua o da imagem anterior; as queimadas (o FIRMS junta
+    # as passagens dos satélites, duas por dia) são baixadas de 3 em 3 horas.
+    eventos_antes = anterior("eventos.png")
+    antes_rgb = np.asarray(Image.open(io.BytesIO(eventos_antes)).convert("RGB")) if eventos_antes else None
+    if antes_rgb is not None and antes_rgb.shape != (ALTURA, LARGURA, 3):
+        antes_rgb = None
+    zeros = np.zeros((ALTURA, LARGURA), np.uint8)
+    novos = 0
+    resultado = parte("Aurora", aurora)
+    if resultado is not None:
+        r = canal(np.clip(resultado[0] / 100.0, 0.0, 1.0) ** 0.5)   # a raiz guarda bem os valores fracos
+        novos += 1
+    else:
+        r = antes_rgb[..., 0] if antes_rgb is not None else zeros
+    frp = parte("Queimadas", queimadas) if AGORA.hour % 3 == 0 and AGORA.minute < 30 or antes_rgb is None else None
+    if frp is not None:
+        g = canal(np.log10(1.0 + frp) / 3.0)                         # até 1000 MW por pixel
+        novos += 1
+    else:
+        g = antes_rgb[..., 1] if antes_rgb is not None else zeros
+    taxa = parte("Relâmpagos", relampagos, temperatura)
+    if taxa is not None:
+        b = canal(np.sqrt(taxa / 0.5))                               # até 0,5 por segundo por pixel
+        novos += 1
+    else:
+        b = antes_rgb[..., 2] if antes_rgb is not None else zeros
+    if novos:
+        gravar_eventos(r, g, b)
+        horas["eventos"] = int(UNIX)
+    else:
+        guardar("eventos.png")
+
+    hora_sol = parte("Sol", sol)
+    if hora_sol is not None:
+        horas["sol"] = int(hora_sol)
+    else:
+        guardar("sol.jpg")
+
+    linhas_iss = parte("ISS", iss) or linhas_anteriores(antes, ("iss",))
+    linhas_cometas = parte("Cometas", cometas) if AGORA.hour % 6 == 0 and AGORA.minute < 30 or not antes else None
+    if linhas_cometas is None:
+        linhas_cometas = linhas_anteriores(antes, ("cometa",))
+
+    with open(os.path.join(SITE, "agora.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("oasis 1 %d\n" % UNIX)
+        if k is not None:
+            f.write("kp %d %d\n" % k)
+        for nome in ("nuvens", "eventos", "sol"):
+            if nome in horas:
+                f.write("%s %d\n" % (nome, horas[nome]))
+        for linha in linhas_iss + linhas_cometas:
+            f.write(linha + "\n")
+        f.write("fim\n")
+    for nome in sorted(os.listdir(SITE)):
+        print("%-12s %8d bytes" % (nome, os.path.getsize(os.path.join(SITE, nome))))
+
+
+def guardar(nome):
+    dado = anterior(nome)
+    if dado is None:
+        return False
+    with open(os.path.join(SITE, nome), "wb") as f:
+        f.write(dado)
+    print("  continua a versão anterior de", nome)
+    return True
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,4 @@
-name: Kp
+name: Dados de agora
 
 on:
   schedule:
@@ -17,14 +17,18 @@ concurrency:
 jobs:
   kp:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment:
       name: github-pages
       url: ${{ steps.publicar.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Baixar o Kp da NOAA
-        run: python3 kp.py
+      - name: Instalar o que o script usa
+        run: pip install numpy netCDF4 pillow
+
+      - name: Baixar os dados de agora
+        run: python3 atualizar.py
 
       # O GitHub desliga o agendamento de um repositório público que passa 60 dias sem nenhum commit.
       - name: Manter o agendamento ligado
