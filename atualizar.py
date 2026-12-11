@@ -377,8 +377,13 @@ def iss():
     inicio = max(i for i, (t, _) in enumerate(pontos) if t <= UNIX) if pontos[0][0] <= UNIX else 0
     pontos = [p for p in pontos[inicio:] if p[0] <= UNIX + HORAS_ISS * 3600.0 + 300.0]
     passo = pontos[1][0] - pontos[0][0]
-    if any(abs(b[0] - a[0] - passo) > 0.5 for a, b in zip(pontos, pontos[1:])):
-        raise ValueError("a trajetória da ISS não tem passo igual")
+    # Às vezes a NASA emenda dois trechos e o passo muda (em 11/12/2026, 60 s numa emenda): fica só o trecho até ela.
+    for i in range(1, len(pontos)):
+        if abs(pontos[i][0] - pontos[i - 1][0] - passo) > 0.5:
+            pontos = pontos[:i]
+            break
+    if len(pontos) < 2 or pontos[-1][0] < UNIX + 3600.0:
+        raise ValueError("a trajetória da ISS tem menos de uma hora com o passo igual")
     linhas = ["iss %d %d %d" % (pontos[0][0], passo, len(pontos))]
     for _, v in pontos:
         linhas.append("%.3f %.3f %.3f %.6f %.6f %.6f" % tuple(float(x) for x in v))
