@@ -31,7 +31,12 @@ snow and sea ice and the closest asteroid flyby) to a page, for the OASIS Observ
     em km e km/s, J2000, de `passo` em `passo` segundos a partir de `inicio`, nas próximas 13 horas). Sem asteroide
     perto, a linha não aparece.
 - `nuvens.jpg`: as nuvens (2048 x 1024, mapa-múndi com a longitude -180° na esquerda), pela temperatura do topo delas
-  no infravermelho. Perto dos polos, onde os satélites geoestacionários não veem, entram nuvens desenhadas.
+  no infravermelho. Perto dos polos, onde os satélites geoestacionários não veem, entram nuvens desenhadas. É a imagem
+  que a versão do mundo até 12/12/2026 lê.
+- `nuvens_finas.jpg`: as mesmas nuvens com uns 7 km por pixel (a grade do GMGSI lida entre os pixels), de 64° N a
+  64° S, em 2048 x 2048 (o VRChat não baixa imagens maiores): três faixas de 120° de longitude, mais 2° de cada lado,
+  uma em cada canal (vermelho de -182° a -58°, verde de -62° a 62° e azul de 58° a 182°), com o norte em cima. JPEG de
+  qualidade 95, sem juntar os pixels das cores (4:4:4).
 - `eventos.png`: 2048 x 1024, mapa-múndi. Vermelho: aurora (a raiz da chance, 0 a 100%). Verde: queimadas das últimas
   24 horas (log10(1 + MW) / 3). Azul: relâmpagos (raiz de relâmpagos por segundo / 0,5). O pixel do canto de cima na
   esquerda vale 128 nos três canais (para conferir a leitura).

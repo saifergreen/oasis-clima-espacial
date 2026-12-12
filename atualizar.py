@@ -5,7 +5,12 @@
 #   agora.txt    o texto que o mundo lê: o Kp, a hora de cada imagem, a trajetória da ISS, as órbitas dos cometas, o
 #                vento solar, o raio X do Sol (e as explosões), as escalas da NOAA, os ciclones tropicais de agora, o
 #                tamanho do gelo do mar e o asteroide que passa mais perto da Terra nos próximos dias (com a trajetória).
-#   nuvens.jpg   as nuvens do mundo inteiro (2048 x 1024, mapa-múndi), do infravermelho dos satélites geoestacionários.
+#   nuvens.jpg   as nuvens do mundo inteiro (2048 x 1024, mapa-múndi), do infravermelho dos satélites geoestacionários
+#                (a versão do mundo até 12/12/2026 lê ela).
+#   nuvens_finas.jpg  as mesmas nuvens com uns 7 km por pixel, de 64° N a 64° S: 2048 x 2048, em três faixas de 120° de
+#                longitude (mais 2° de cada lado), uma em cada canal (vermelho de -182° a -58°, verde de -62° a 62° e
+#                azul de 58° a 182°). O VRChat não baixa imagens maiores que 2048. JPEG de qualidade 95 sem juntar os
+#                pixels das cores (4:4:4): cada canal erra uns 2 números em 255 (o PNG teria o dobro do tamanho).
 #   eventos.png  2048 x 1024, mapa-múndi: no vermelho a aurora (OVATION), no verde as queimadas (FIRMS) e no azul os
 #                relâmpagos (GLM, mais os estimados pelas nuvens fora da vista do GLM).
 #   sol.jpg      o Sol de agora em luz visível (SDO/HMI), 512 x 512, com o disco encostando nas bordas.
@@ -44,6 +49,15 @@ NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 # Onde o mundo põe a imagem: o centro de cada pixel (graus).
 LON = -180.0 + (np.arange(LARGURA) + 0.5) * 360.0 / LARGURA
 LAT = 90.0 - (np.arange(ALTURA) + 0.5) * 180.0 / ALTURA
+
+# nuvens_finas.jpg: a latitude de cima e a de baixo e as três faixas de longitude.
+FINAS_LADO = 2048
+FINAS_LAT = 64.0
+FINAS_FAIXA, FINAS_MARGEM = 120.0, 2.0
+FINAS_LAT_LINHAS = FINAS_LAT - (np.arange(FINAS_LADO) + 0.5) * 2.0 * FINAS_LAT / FINAS_LADO
+FINAS_LON = np.stack([-180.0 + FINAS_FAIXA * k - FINAS_MARGEM
+                      + (np.arange(FINAS_LADO) + 0.5) * (FINAS_FAIXA + 2.0 * FINAS_MARGEM) / FINAS_LADO
+                      for k in range(3)])
 
 # Para calibrar o mundo: o pixel do canto de cima, na esquerda (no polo norte), de eventos.png e de gelo.png vale 128 nos
 # três canais. O mundo lê ele para saber se a imagem chegou como cor (com a curva do sRGB) ou como número.
@@ -91,7 +105,8 @@ def kp():
 # ----- Nuvens (GMGSI: o mosaico dos satélites geoestacionários da NOAA, em infravermelho) -----
 
 def nuvens():
-    """Devolve a imagem das nuvens (0 a 1), a temperatura do topo delas (K, NaN fora da vista dos satélites) e a hora."""
+    """Devolve a imagem das nuvens (0 a 1), a temperatura do topo delas (K, NaN fora da vista dos satélites), a hora e
+    as nuvens finas (FINAS_LADO x FINAS_LADO x 3, de 0 a 1)."""
     chave = None
     for horas in range(0, 4):
         h = AGORA - datetime.timedelta(hours=horas)
@@ -128,9 +143,7 @@ def nuvens():
     contagem = dado[linha][:, coluna]
     fora = (LAT < lat_linhas[0] - 0.1) | (LAT > lat_linhas[-1] + 0.1)
     contagem[fora, :] = np.nan
-    # Os números vão de 0 a 255 na escala de 8 bits da NOAA para o infravermelho (o "modo A" do GOES): quanto maior,
-    # mais frio; 176 = 242 K, com 1 K por número de 163 K (255) a 242 K e 0,5 K por número de 242 K a 330 K (0).
-    temperatura = np.where(contagem >= 176.0, 418.0 - contagem, (660.0 - contagem) / 2.0)
+    temperatura = kelvin(contagem)
     print("  temperatura: %.0f a %.0f K; percentis 5, 50 e 95: %s" % (
         np.nanmin(temperatura), np.nanmax(temperatura), np.round(np.nanpercentile(temperatura, [5, 50, 95]))))
 
@@ -140,7 +153,7 @@ def nuvens():
     chao = np.where(np.isnan(chao), 260.0, chao)
     chao = np.convolve(np.pad(chao, 20, mode="edge"), np.ones(41) / 41.0, mode="same")[20:-20]
     frio = chao[:, None] - temperatura
-    cobertura = np.clip((frio - 6.0) / 45.0, 0.0, 1.0) ** 0.8
+    cobertura = como_nuvem(frio)
     # Fora da vista dos satélites (perto dos polos, e onde faltar um satélite) entram as nuvens desenhadas do mundo
     # (nuvens_desenhadas.jpg, as mesmas da versão sem internet), misturadas devagar na beirada. Depois de uns 58° de
     # latitude os satélites veem a Terra muito de lado (o infravermelho fica frio demais e parece nuvem): ali as
@@ -152,7 +165,48 @@ def nuvens():
     cobertura = np.nan_to_num(cobertura, nan=0.0) * peso + desenhadas * (1.0 - peso)
     print("  nuvens: chão de %.0f K (trópicos) a %.0f K (alto das latitudes); %.0f%% do mapa com dado"
           % (chao[ALTURA // 2], chao[ALTURA // 10], 100.0 * np.mean(valido)))
-    return cobertura, temperatura, hora
+
+    # As nuvens finas: a temperatura na grade do GMGSI (uns 8 km), lida entre os pixels (bilinear) em vez do vizinho
+    # mais perto, que deixava a imagem salpicada; o chão, o peso e as desenhadas vêm do mapa de 2048 x 1024.
+    lat_mapa, lon_mapa = LAT[::-1], LON
+    lat = FINAS_LAT_LINHAS
+    lon = FINAS_LON.reshape(-1)
+    fina = como_nuvem(np.interp(lat, lat_mapa, chao[::-1])[:, None]
+                      - entre_pixels(kelvin(dado), lat_linhas, lon_colunas, lat, lon))
+    # Com uns 8 km por pixel, o ruído do infravermelho e os pedacinhos de nuvem baixa viram um véu fraco e salpicado no
+    # mar limpo: abaixo de uns 10% de nuvem, ela apaga aos poucos.
+    x = np.clip((fina - 0.03) / 0.12, 0.0, 1.0)
+    fina = fina * x * x * (3.0 - 2.0 * x)
+    peso_fino = entre_pixels(peso[::-1], lat_mapa, lon_mapa, lat, lon)
+    fina = np.nan_to_num(fina, nan=0.0) * peso_fino + entre_pixels(desenhadas[::-1], lat_mapa, lon_mapa, lat, lon) * (1.0 - peso_fino)
+    fina = fina.reshape(FINAS_LADO, 3, FINAS_LADO).transpose(0, 2, 1)
+    return cobertura, temperatura, hora, fina
+
+
+def kelvin(contagem):
+    """Os números vão de 0 a 255 na escala de 8 bits da NOAA para o infravermelho (o "modo A" do GOES): quanto maior,
+    mais frio; 176 = 242 K, com 1 K por número de 163 K (255) a 242 K e 0,5 K por número de 242 K a 330 K (0)."""
+    return np.where(contagem >= 176.0, 418.0 - contagem, (660.0 - contagem) / 2.0)
+
+
+def como_nuvem(frio):
+    """Quanto de nuvem pela diferença (K) entre o chão e o topo."""
+    return np.clip((frio - 6.0) / 45.0, 0.0, 1.0) ** 0.8
+
+
+def entre_pixels(dado, lat_linhas, lon_colunas, lat, lon):
+    """O dado de uma grade (latitude crescente nas linhas, longitude crescente nas colunas, dando a volta) nas
+    latitudes lat e nas longitudes lon, lido entre os pixels (bilinear). Fora das latitudes da grade, repete a beirada."""
+    lon_volta = np.concatenate([lon_colunas[-1:] - 360.0, lon_colunas, lon_colunas[:1] + 360.0])
+    d = np.concatenate([dado[:, -1:], dado, dado[:, :1]], axis=1).astype(np.float32)
+    x = np.interp((np.asarray(lon) + 180.0) % 360.0 - 180.0, lon_volta, np.arange(len(lon_volta)))
+    y = np.interp(lat, lat_linhas, np.arange(len(lat_linhas)))
+    x0 = np.floor(x).astype(int).clip(0, len(lon_volta) - 2)
+    y0 = np.floor(y).astype(int).clip(0, len(lat_linhas) - 2)
+    fx = (x - x0).astype(np.float32)
+    fy = (y - y0).astype(np.float32)[:, None]
+    linha = lambda y: d[y][:, x0] * (1.0 - fx) + d[y][:, x0 + 1] * fx
+    return linha(y0) * (1.0 - fy) + linha(y0 + 1) * fy
 
 
 def media_caixa(a, raio):
@@ -167,9 +221,11 @@ def media_caixa(a, raio):
     return (s[n:] - s[:-n]) / n
 
 
-def gravar_nuvens(cobertura):
+def gravar_nuvens(cobertura, fina):
     Image.fromarray((np.clip(cobertura, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), "L").save(
         os.path.join(SITE, "nuvens.jpg"), quality=88, optimize=True)
+    Image.fromarray((np.clip(fina, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), "RGB").save(
+        os.path.join(SITE, "nuvens_finas.jpg"), quality=95, subsampling=0, optimize=True)
 
 
 # ----- Aurora (OVATION, da NOAA) -----
@@ -905,11 +961,12 @@ def main():
     resultado = parte("Nuvens", nuvens)
     temperatura = None
     if resultado is not None:
-        cobertura, temperatura, hora_nuvens = resultado
+        cobertura, temperatura, hora_nuvens, fina = resultado
         horas["nuvens"] = int(hora_nuvens)
-        gravar_nuvens(cobertura)
+        gravar_nuvens(cobertura, fina)
     else:
         guardar("nuvens.jpg")
+        guardar("nuvens_finas.jpg")
 
     # eventos.png: cada canal com a sua fonte. O que falhar continua o da imagem anterior; as queimadas (o FIRMS junta
     # as passagens dos satélites, duas por dia) são baixadas de 3 em 3 horas.
