@@ -1,5 +1,8 @@
 name: Dados de agora
 
+# Uma volta chama a seguinte (o job "proxima", no fim): o agendamento do GitHub descarta quase todas as execuções
+# (em 11/12/2026 rodou 1 das 46), e a documentação dele não garante nenhuma. O agendamento fica como reserva, para
+# recomeçar a corrente se ela parar. Para parar tudo: Actions > Dados de agora > Disable workflow.
 on:
   schedule:
     - cron: "7,37 * * * *"   # de meia em meia hora, fora do começo da hora (quando o GitHub atrasa mais)
@@ -10,14 +13,13 @@ permissions:
   pages: write
   id-token: write
 
-concurrency:
-  group: kp
-  cancel-in-progress: false
-
 jobs:
   kp:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    concurrency:
+      group: kp
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.publicar.outputs.page_url }}
@@ -48,3 +50,42 @@ jobs:
 
       - id: publicar
         uses: actions/deploy-pages@v5
+
+  # Espera até a próxima meia hora e chama a volta seguinte. Os 25 minutos são do ambiente "espera" (a regra do
+  # ambiente, no GitHub), que não ocupa máquina nem conta tempo; depois ela espera até o próximo :07 ou :37 (o
+  # atualizar.py conta com uma volta em cada meia hora). Uma volta cancelada não chama a seguinte.
+  proxima:
+    needs: kp
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: espera
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # Sem a espera do ambiente, uma volta chamaria a outra sem parar: aí a corrente para e o GitHub avisa (falha).
+      - name: Conferir a espera do ambiente
+        run: |
+          inicio=$(gh api repos/$GH_REPO/actions/runs/${{ github.run_id }} -q .run_started_at)
+          if [ $(( $(date +%s) - $(date -d "$inicio" +%s) )) -lt 1200 ]; then
+            echo "::error::A volta não esperou os 25 minutos do ambiente espera (Settings > Environments > espera)."
+            exit 1
+          fi
+
+      - name: Esperar até o próximo :07 ou :37
+        run: |
+          agora=$(date +%s)
+          espera=$(( (agora - 420) / 1800 * 1800 + 2220 - agora ))
+          if [ $espera -le 600 ]; then sleep $espera; fi
+
+      - name: Chamar a volta seguinte
+        run: |
+          # Se uma volta mais nova já está andando (manual ou do agendamento), é ela que segue a corrente.
+          mais_novas=$(gh run list --workflow kp.yml --limit 20 --json number,status \
+            -q '[.[] | select(.number > ${{ github.run_number }} and .status != "completed")] | length')
+          if [ "$mais_novas" = "0" ]; then
+            gh workflow run kp.yml
+          fi
