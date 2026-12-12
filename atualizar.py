@@ -13,7 +13,8 @@
 #                pixels das cores (4:4:4): cada canal erra uns 2 números em 255 (o PNG teria o dobro do tamanho).
 #   eventos.png  2048 x 1024, mapa-múndi: no vermelho a aurora (OVATION), no verde as queimadas (FIRMS) e no azul os
 #                relâmpagos (GLM, mais os estimados pelas nuvens fora da vista do GLM).
-#   sol.jpg      o Sol de agora em luz visível (SDO/HMI), 512 x 512, com o disco encostando nas bordas.
+#   sol.jpg      o Sol de agora em luz visível (SDO/HMI), 1024 x 1024 (era 512 até 12/12/2026), com o disco encostando
+#                nas bordas.
 #   gelo.png     2048 x 1024, mapa-múndi: no vermelho quanto do pixel está branco (neve ou gelo), no verde quanto dele
 #                tem dado (o hemisfério norte inteiro, do IMS, e do sul até uns 39° S, do Sea Ice Index, que só vale
 #                no mar: na terra do sul, os números são os do mar mais perto).
@@ -390,7 +391,8 @@ def gravar_eventos(r, g, b):
 # ----- Sol (SDO/HMI, da NASA: o intensitygrama, a foto em luz visível, com as manchas) -----
 
 def sol():
-    imagem = Image.open(io.BytesIO(baixar("https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_HMII.jpg"))).convert("L")
+    # A foto de 2048, reduzida para 1024: o disco ocupa uns 91% dela, e a de 1024 teria que ser aumentada um pouco.
+    imagem = Image.open(io.BytesIO(baixar("https://sdo.gsfc.nasa.gov/assets/img/latest/latest_2048_HMII.jpg"))).convert("L")
     a = np.asarray(imagem, np.float32)
     # O disco: os pixels claros. O centro e o raio saem da área e do centro de massa deles.
     claro = a > 0.25 * np.percentile(a, 99)
@@ -399,7 +401,7 @@ def sol():
     yy, xx = np.nonzero(claro)
     cy, cx = yy.mean(), xx.mean()
     raio = math.sqrt(n / math.pi)
-    lado = 512
+    lado = 1024   # o telescópio do mundo mostra o Sol com uns 860 pixels (era 512 até 12/12/2026)
     # Recorta o quadrado do disco (com 1% de folga) e reduz.
     m = raio * 1.01
     recorte = imagem.crop((int(round(cx - m)), int(round(cy - m)), int(round(cx + m)), int(round(cy + m))))

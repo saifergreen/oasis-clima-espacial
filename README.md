@@ -40,7 +40,7 @@ snow and sea ice and the closest asteroid flyby) to a page, for the OASIS Observ
 - `eventos.png`: 2048 x 1024, mapa-múndi. Vermelho: aurora (a raiz da chance, 0 a 100%). Verde: queimadas das últimas
   24 horas (log10(1 + MW) / 3). Azul: relâmpagos (raiz de relâmpagos por segundo / 0,5). O pixel do canto de cima na
   esquerda vale 128 nos três canais (para conferir a leitura).
-- `sol.jpg`: o Sol de agora em luz visível, 512 x 512.
+- `sol.jpg`: o Sol de agora em luz visível, 1024 x 1024 (até 12/12/2026, 512 x 512).
 - `gelo.png`: 2048 x 1024, mapa-múndi, uma vez por dia. Vermelho: quanto do pixel está coberto de neve ou de gelo (no
   sul, a concentração do gelo do mar). Verde: quanto do pixel tem dado (o hemisfério norte inteiro e, no sul, até uns
   39° S). No sul só vale o mar: na terra, os números são os do mar mais perto (a neve do hemisfério sul fica de fora).
