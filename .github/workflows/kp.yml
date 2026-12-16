@@ -22,7 +22,7 @@ jobs:
       cancel-in-progress: false
     environment:
       name: github-pages
-      url: ${{ steps.publicar.outputs.page_url }}
+      url: ${{ steps.publicar.outputs.page_url || steps.publicar_de_novo.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
 
@@ -48,7 +48,19 @@ jobs:
         with:
           path: site
 
+      # Às vezes o GitHub ainda não acha o pacote que acabou de receber ("Fetching artifact metadata failed": 10 voltas
+      # em umas 150, de 14 a 16/12/2026, com o pacote registrado no mesmo segundo). Aí tenta de novo 30 segundos
+      # depois; só se as duas falharem a volta fica com falha (e o GitHub manda o e-mail).
       - id: publicar
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - name: Esperar para publicar de novo
+        if: steps.publicar.outcome == 'failure'
+        run: sleep 30
+
+      - id: publicar_de_novo
+        if: steps.publicar.outcome == 'failure'
         uses: actions/deploy-pages@v5
 
   # Espera até a próxima meia hora e chama a volta seguinte. Os 25 minutos são do ambiente "espera" (a regra do
